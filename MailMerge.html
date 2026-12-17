@@ -20,6 +20,12 @@
     #status.warn { color: #e37400; }
     #status.ok { color: #188038; }
     .hidden { display: none; }
+    input[type=datetime-local] { width: 100%; box-sizing: border-box; padding: 4px; }
+    #scheduledBox { margin-top: 14px; border-top: 1px solid #eee; padding-top: 8px; }
+    #scheduledBox .title { color: #5f6368; font-weight: bold; margin-bottom: 4px; }
+    .job { display: flex; justify-content: space-between; gap: 6px; padding: 4px 0; border-bottom: 1px dashed #eee; font-size: 12px; }
+    .job .when { font-weight: bold; color: #1a73e8; }
+    .job .meta { color: #5f6368; word-break: break-all; }
     .lang { display: flex; justify-content: flex-end; align-items: center; gap: 4px; margin-bottom: 8px; font-size: 12px; color: #5f6368; }
     .lang select { width: auto; }
     .footer { position: absolute; bottom: 0; left: 0; right: 0; height: 34px; line-height: 34px; padding: 0 12px; box-sizing: border-box; background: #fff; border-top: 1px solid #eee; color: #80868b; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -90,7 +96,13 @@
         <legend><b><?= s.mode_legend ?></b></legend>
         <div><input type="radio" id="modeTest" name="mode" value="test"> <label for="modeTest"><?= s.mode_test ?></label></div>
         <div><input type="radio" id="modeRun" name="mode" value="run" checked> <label for="modeRun"><?= s.mode_run ?></label></div>
+        <div><input type="radio" id="modeSchedule" name="mode" value="schedule"> <label for="modeSchedule"><?= s.mode_schedule ?></label></div>
       </fieldset>
+      <div id="scheduleBox" class="hidden" style="margin-top:8px">
+        <label class="title" for="scheduleAt"><?= s.schedule_at_label ?></label>
+        <input type="datetime-local" id="scheduleAt">
+        <div class="hint"><?= s.schedule_hint ?></div>
+      </div>
     </div>
 
     <div class="block">
@@ -99,6 +111,11 @@
       <div id="status"></div>
     </div>
   </form>
+
+  <div id="scheduledBox" class="hidden">
+    <div class="title"><?= s.scheduled_title ?></div>
+    <div id="scheduledList"></div>
+  </div>
 </div>
 
 <div class="footer">Mail Merge with inline images © David Sung · <a href="https://github.com/david097/GAS-Mail-Merge-with-inline-images" target="_blank">GitHub</a></div>
@@ -173,6 +190,7 @@
       senders = data.senders;
       fillSelect($('senderEmail'), senders, function (s) { return s.email; }, function (s) { return s.email; });
       $('senderName').value = data.senderName || '';
+      renderScheduled(data.scheduled || []);
       setStatus('');
     });
   }
@@ -195,7 +213,9 @@
   function resetRunButton() {
     confirmPending = false;
     $('runBtn').disabled = false;
-    $('runBtn').textContent = mode() === 'test' ? S.btn_test : S.btn_run;
+    var m = mode();
+    $('runBtn').textContent = m === 'test' ? S.btn_test : m === 'schedule' ? S.btn_schedule : S.btn_run;
+    $('scheduleBox').className = m === 'schedule' ? '' : 'hidden';
   }
 
   function collect() {
@@ -230,6 +250,7 @@
     var opts = collect();
     if (!opts.draftId) return setStatus(S.err_no_draft_selected, 'err');
     if (opts.mode === 'test') return send(opts);
+    if (opts.mode === 'schedule') return scheduleClick(opts);
     if (confirmPending) return send(opts);
 
     // Show how many people will receive the email, then require a second click.
@@ -246,8 +267,90 @@
     });
   });
 
+  /* ---------- Scheduled sending ---------- */
+
+  function scheduleAtMs() {
+    var v = $('scheduleAt').value;
+    return v ? new Date(v).getTime() : 0; // interpreted in this computer's time zone
+  }
+
+  function formatWhen(ms) {
+    return new Date(ms).toLocaleString(document.documentElement.lang || undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+    });
+  }
+
+  function scheduleClick(opts) {
+    var at = scheduleAtMs();
+    if (!at) return setStatus(S.err_schedule_time_required, 'err');
+    if (at < Date.now() + 2 * 60 * 1000) return setStatus(S.err_schedule_too_soon, 'err');
+
+    if (confirmPending) {
+      $('runBtn').disabled = true;
+      setStatus(S.scheduling);
+      call('scheduleMailMerge', [opts, at], function (list) {
+        renderScheduled(list);
+        resetRunButton();
+        setStatus(tr('scheduled_ok', { when: formatWhen(at) }), 'ok');
+      });
+      return;
+    }
+
+    // Show who will receive it and when, then require a second click.
+    $('runBtn').disabled = true;
+    call('getSendPreview', [opts.sheetName], function (p) {
+      $('runBtn').disabled = false;
+      if (!p.pending) {
+        setStatus(tr('nothing_to_send', { sent: p.sent, invalid: p.invalid }), 'warn');
+        return;
+      }
+      confirmPending = true;
+      $('runBtn').textContent = tr('btn_confirm_schedule', { n: p.pending });
+      setStatus(tr('confirm_schedule', { n: p.pending, when: formatWhen(at), sent: p.sent, invalid: p.invalid }), 'warn');
+    });
+  }
+
+  function renderScheduled(list) {
+    var box = $('scheduledList');
+    box.innerHTML = '';
+    $('scheduledBox').className = list.length ? '' : 'hidden';
+    list.forEach(function (job) {
+      var row = document.createElement('div');
+      row.className = 'job';
+      var info = document.createElement('div');
+      var when = document.createElement('div');
+      when.className = 'when';
+      when.textContent = formatWhen(job.at) + (job.continuing ? ' · ' + S.scheduled_continuing : '');
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = job.subject + ' · ' + job.sheetName;
+      info.appendChild(when);
+      info.appendChild(meta);
+      var cancel = document.createElement('a');
+      cancel.className = 'link';
+      cancel.textContent = S.scheduled_cancel;
+      cancel.addEventListener('click', function () {
+        call('cancelScheduled', [job.id], function (l) {
+          renderScheduled(l);
+          setStatus(S.scheduled_cancelled, 'ok');
+        });
+      });
+      row.appendChild(info);
+      row.appendChild(cancel);
+      box.appendChild(row);
+    });
+  }
+
+  /** Default schedule time: the next full hour, as a datetime-local value. */
+  function defaultScheduleValue() {
+    var d = new Date(Date.now() + 60 * 60 * 1000);
+    d.setMinutes(0, 0, 0);
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
   // Any change cancels a pending confirmation.
-  ['draft', 'sheet', 'senderEmail', 'modeTest', 'modeRun'].forEach(function (id) {
+  ['draft', 'sheet', 'senderEmail', 'modeTest', 'modeRun', 'modeSchedule', 'scheduleAt'].forEach(function (id) {
     $(id).addEventListener('change', function () { resetRunButton(); setStatus(''); });
   });
 
@@ -289,6 +392,7 @@
   // Browsers may restore a checked state on reload while the box stays hidden; always start unchecked.
   $('useSlide').checked = false;
   $('slideBox').className = 'hidden';
+  $('scheduleAt').value = defaultScheduleValue();
 
   load();
 </script>

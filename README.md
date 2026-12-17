@@ -12,6 +12,7 @@ Send personalised emails to everyone in a Google Sheet, using a Gmail draft as t
 - **Send from an alias** configured in Gmail ("Send mail as"), with Reply-To set to the same address.
 - **Test email** to yourself before sending to everyone.
 - **Resumable** — sent rows are marked `EMAIL_SENT`; failures are recorded per row and don't stop the run. Long lists stop safely before the 6-minute limit and continue on the next run.
+- **Scheduled sending** — pick a date and time; it runs on Google's servers and emails you a summary afterwards.
 - **Personalised slide image** (optional) — render the first slide of a Google Slides file per recipient and embed it with `{{SlideImage}}`.
 - **Multilingual UI** — English and Korean, auto-detected from the Google account language and switchable in the sidebar.
 
@@ -66,6 +67,15 @@ Send personalised emails to everyone in a Google Sheet, using a Gmail draft as t
 | `ERROR: …` | Failed, with the reason. Fix it and click RUN again. |
 
 The **`Mail Merge Sent At`** column (created next to the status column) records the time of the last successful send. Test emails don't change the sheet.
+
+### Scheduled sending
+
+1. Choose **Schedule mail merge**, pick the date and time, click **SCHEDULE**, then click again to confirm.
+2. You can close the spreadsheet. The send runs on Google's servers and may start a few minutes after the chosen time.
+3. Scheduled sends are listed at the bottom of the sidebar, where you can **Cancel** them.
+4. When it finishes, a summary (sent / skipped / failed) is emailed to you. Long lists continue automatically in follow-up runs.
+
+Notes: the draft and the recipient sheet are read **at send time** — edits made before then are included, and a deleted draft makes the send fail (you'll get an email). Up to 10 scheduled sends, at most 60 days ahead. The first time you schedule, Google asks for one extra permission (to manage triggers).
 
 ### Slide image (optional)
 

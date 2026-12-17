@@ -7,6 +7,7 @@
  *    in the subject, body and sender name survive, and Gmail "Send mail as" aliases work.
  *  - Inline images and attachments in the draft are preserved.
  *  - Optional: a Google Slides page rendered per recipient and embedded with {{SlideImage}}.
+ *  - Scheduled sending with one-off time-driven triggers; a summary is emailed afterwards.
  *  - UI text is localised (see i18n.gs and Lang_*.gs).
  *
  * Required: Apps Script editor > Services (+) > Gmail API
@@ -26,6 +27,14 @@ const CONFIG = {
   TIME_LIMIT_MS: 5 * 60 * 1000, // stop safely before Apps Script's 6-minute execution limit
   SLIDE_CID: 'mm_slide_image',
   PROP_SENDER_NAME: 'mm_sender_name',
+  // Scheduled sending
+  PROP_JOBS: 'mm_scheduled_jobs',
+  MAX_SCHEDULED: 10,                          // Apps Script allows 20 triggers per user per script
+  SCHEDULE_MIN_LEAD_MS: 2 * 60 * 1000,        // at least 2 minutes ahead
+  SCHEDULE_MAX_AHEAD_MS: 60 * 24 * 60 * 60 * 1000, // at most 60 days ahead
+  CONTINUE_DELAY_MS: 60 * 1000,               // gap between continuation runs of a long list
+  SCHEDULE_RETRY_MS: 5 * 60 * 1000,           // retry delay when another run holds the lock
+  REPORT_MAX_ERRORS: 50,
 };
 
 /* ======================================================================
@@ -87,6 +96,7 @@ function getSidebarData() {
     sheets: ss.getSheets().map(s => s.getName()),
     activeSheet: ss.getActiveSheet().getName(),
     senderName: getDefaultSenderName_(senders),
+    scheduled: listScheduled(),
   };
 }
 
@@ -129,38 +139,50 @@ function getSendPreview(sheetName) {
 }
 
 /**
- * Runs the mail merge.
+ * Runs the mail merge now (from the sidebar).
  * @param {Object} opts {draftId, sheetName, senderEmail, senderName, cc, bcc, mode: 'test'|'run', slideUrl}
  */
 function startMailMerge(opts) {
-  const lock = LockService.getUserLock();
+  // Script-wide lock: a manual run and a scheduled run never overlap (no double sends).
+  const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) throw new Error(t('err_busy'));
   try {
-    return runMailMerge_(opts);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    ss.toast(opts.mode === 'test' ? t('toast_test') : t('toast_run'), 'Mail Merge', -1);
+    const r = executeMerge_(opts, ss);
+    ss.toast(t('toast_done'), 'Mail Merge', 3);
+    const out = HtmlService.createHtmlOutput(buildResultHtml_(r)).setWidth(540).setHeight(460);
+    SpreadsheetApp.getUi().showModalDialog(out, r.isTest ? t('result_title_test') : t('result_title_run'));
+    return r.summary;
   } finally {
     lock.releaseLock();
   }
 }
 
 /* ======================================================================
- * Mail merge core
+ * Mail merge core (no UI calls, so it also runs from a time-driven trigger)
  * ====================================================================== */
 
-function runMailMerge_(opts) {
+/**
+ * @param {Object} opts   sidebar options; opts.skipErrorRows skips rows already marked ERROR
+ *                        (used when a scheduled run continues, so a failing row isn't retried forever)
+ * @param {Spreadsheet} ss
+ * @return {{summary, log, sheetName, subject, opts, isTest, tz}}
+ */
+function executeMerge_(opts, ss) {
   const startedAt = Date.now();
   const isTest = opts.mode === 'test';
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tz = ss.getSpreadsheetTimeZone();
 
   if (typeof Gmail === 'undefined') throw new Error(t('err_gmail_service'));
   if (!opts.draftId) throw new Error(t('err_no_draft_selected'));
 
-  const sheet = getSheet_(opts.sheetName);
+  const sheet = getSheet_(opts.sheetName, ss);
   const table = readTable_(sheet, !isTest); // test mode never modifies the sheet
   const template = loadTemplate_(opts.draftId);
   const cc = parseAddressList_(opts.cc, 'CC');
   const bcc = parseAddressList_(opts.bcc, 'BCC');
-  const me = Session.getActiveUser().getEmail();
+  const me = myEmail_();
   const from = formatAddress_(opts.senderName, opts.senderEmail || me);
 
   if (opts.senderName) {
@@ -181,23 +203,22 @@ function runMailMerge_(opts) {
   const log = [];
   const summary = { sent: 0, skipped: 0, failed: 0, remaining: 0, stoppedEarly: false, missingFields: [] };
   const missing = {};
+  const done = r => r.sent || (opts.skipErrorRows && r.error);
 
   const targets = isTest ? table.rows.slice(0, 1) : table.rows;
   if (targets.length === 0) throw new Error(t('err_no_rows'));
-
-  ss.toast(isTest ? t('toast_test') : t('toast_run'), 'Mail Merge', -1);
 
   for (let i = 0; i < targets.length; i++) {
     const row = targets[i];
 
     if (!isTest && Date.now() - startedAt > CONFIG.TIME_LIMIT_MS) {
       summary.stoppedEarly = true;
-      summary.remaining = targets.slice(i).filter(r => !r.sent).length;
+      summary.remaining = targets.slice(i).filter(r => !done(r)).length;
       break;
     }
-    if (!isTest && row.sent) {
+    if (!isTest && done(row)) {
       summary.skipped++;
-      log.push({ type: 'skip', text: t('log_already_sent', { email: row.email, row: row.rowNumber }) });
+      if (row.sent) log.push({ type: 'skip', text: t('log_already_sent', { email: row.email, row: row.rowNumber }) });
       continue;
     }
 
@@ -235,9 +256,212 @@ function runMailMerge_(opts) {
   }
 
   summary.missingFields = Object.keys(missing);
-  ss.toast(t('toast_done'), 'Mail Merge', 3);
-  showResultDialog_(opts, sheet, template, summary, log, isTest, tz);
-  return summary;
+  return { summary: summary, log: log, sheetName: sheet.getName(), subject: template.subject, opts: opts, isTest: isTest, tz: tz };
+}
+
+/* ======================================================================
+ * Scheduled sending
+ *
+ * Each scheduled job is stored in the user's properties and fired by a one-off
+ * time-driven trigger. Long lists continue in follow-up triggers one minute apart,
+ * and a summary is emailed to the user when the job finishes or fails.
+ * Trigger times are approximate: Apps Script may run them a few minutes late.
+ * ====================================================================== */
+
+/** Schedules the merge. atMs = epoch milliseconds chosen in the sidebar. Returns the job list. */
+function scheduleMailMerge(opts, atMs) {
+  const at = Number(atMs);
+  if (!at) throw new Error(t('err_schedule_time_required'));
+  if (at < Date.now() + CONFIG.SCHEDULE_MIN_LEAD_MS) throw new Error(t('err_schedule_too_soon'));
+  if (at > Date.now() + CONFIG.SCHEDULE_MAX_AHEAD_MS) throw new Error(t('err_schedule_too_far'));
+
+  const jobs = loadJobs_();
+  if (Object.keys(jobs).length >= CONFIG.MAX_SCHEDULED) {
+    throw new Error(t('err_schedule_too_many', { max: CONFIG.MAX_SCHEDULED }));
+  }
+
+  // Validate now, so problems show up in the sidebar instead of at send time.
+  if (typeof Gmail === 'undefined') throw new Error(t('err_gmail_service'));
+  if (!opts.draftId) throw new Error(t('err_no_draft_selected'));
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  readTable_(getSheet_(opts.sheetName, ss), false);
+  const template = loadTemplate_(opts.draftId);
+  parseAddressList_(opts.cc, 'CC');
+  parseAddressList_(opts.bcc, 'BCC');
+  if (opts.senderName) {
+    PropertiesService.getUserProperties().setProperty(CONFIG.PROP_SENDER_NAME, opts.senderName);
+  }
+
+  const trigger = ScriptApp.newTrigger('runScheduledMailMerge').timeBased().at(new Date(at)).create();
+  const id = Utilities.getUuid();
+  jobs[id] = {
+    id: id,
+    at: at,
+    triggerId: trigger.getUniqueId(),
+    spreadsheetId: ss.getId(),
+    lang: getLang_(),
+    subject: template.subject || t('draft_no_subject'),
+    continuing: false,
+    totals: { sent: 0, skipped: 0, failed: 0 },
+    errors: [],
+    opts: {
+      draftId: opts.draftId,
+      sheetName: opts.sheetName,
+      senderEmail: opts.senderEmail,
+      senderName: opts.senderName,
+      cc: opts.cc,
+      bcc: opts.bcc,
+      slideUrl: opts.slideUrl || '',
+      mode: 'run',
+    },
+  };
+  saveJobs_(jobs);
+  return listScheduled();
+}
+
+/** Scheduled jobs for the sidebar, earliest first. Drops jobs whose trigger was deleted elsewhere. */
+function listScheduled() {
+  const jobs = loadJobs_();
+  const live = {};
+  ScriptApp.getProjectTriggers().forEach(tr => { live[tr.getUniqueId()] = true; });
+  let changed = false;
+  Object.keys(jobs).forEach(id => {
+    if (!live[jobs[id].triggerId]) { delete jobs[id]; changed = true; }
+  });
+  if (changed) saveJobs_(jobs);
+  return Object.keys(jobs)
+    .map(id => jobs[id])
+    .sort((a, b) => a.at - b.at)
+    .map(j => ({ id: j.id, at: j.at, subject: truncate_(j.subject, 30), sheetName: j.opts.sheetName, continuing: j.continuing }));
+}
+
+/** Cancels a scheduled job (and its trigger). Returns the job list. */
+function cancelScheduled(id) {
+  const jobs = loadJobs_();
+  if (jobs[id]) {
+    deleteTrigger_(jobs[id].triggerId);
+    delete jobs[id];
+    saveJobs_(jobs);
+  }
+  return listScheduled();
+}
+
+/** Time-driven trigger handler. Not meant to be run by hand. */
+function runScheduledMailMerge(e) {
+  if (!e || !e.triggerUid) return;
+  deleteTrigger_(e.triggerUid);
+
+  const jobs = loadJobs_();
+  const job = Object.keys(jobs).map(id => jobs[id]).filter(j => j.triggerId === e.triggerUid)[0];
+  if (!job) return; // cancelled in the meantime
+  currentLang_ = job.lang || null;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30 * 1000)) {
+    // Another run is in progress: try again shortly.
+    rescheduleJob_(job, CONFIG.SCHEDULE_RETRY_MS);
+    return;
+  }
+
+  let result = null;
+  let failure = null;
+  try {
+    const ss = SpreadsheetApp.openById(job.spreadsheetId);
+    const opts = Object.assign({}, job.opts, { skipErrorRows: job.continuing });
+    result = executeMerge_(opts, ss);
+  } catch (err) {
+    failure = err;
+  } finally {
+    lock.releaseLock();
+  }
+
+  if (result) {
+    job.totals.sent += result.summary.sent;
+    job.totals.failed += result.summary.failed;
+    if (!job.continuing) job.totals.skipped += result.summary.skipped;
+    result.log.filter(l => l.type === 'error').forEach(l => {
+      if (job.errors.length < CONFIG.REPORT_MAX_ERRORS) job.errors.push(l.text);
+    });
+    job.missingFields = result.summary.missingFields;
+    // Continue a long list in a follow-up run, unless the job was cancelled meanwhile.
+    if (result.summary.stoppedEarly && loadJobs_()[job.id]) {
+      job.continuing = true;
+      rescheduleJob_(job, CONFIG.CONTINUE_DELAY_MS);
+      return;
+    }
+  }
+
+  const fresh = loadJobs_();
+  delete fresh[job.id];
+  saveJobs_(fresh);
+  try {
+    sendScheduleReport_(job, failure);
+  } catch (err) {
+    console.error('Could not send the schedule report: ' + err.message);
+  }
+}
+
+function rescheduleJob_(job, delayMs) {
+  const trigger = ScriptApp.newTrigger('runScheduledMailMerge').timeBased().after(delayMs).create();
+  job.triggerId = trigger.getUniqueId();
+  const jobs = loadJobs_();
+  jobs[job.id] = job;
+  saveJobs_(jobs);
+}
+
+/** Emails the result of a scheduled job to the user (raw MIME, so emoji in the subject survive). */
+function sendScheduleReport_(job, failure) {
+  const ss = SpreadsheetApp.openById(job.spreadsheetId);
+  const tz = ss.getSpreadsheetTimeZone();
+  const when = Utilities.formatDate(new Date(job.at), tz, 'yyyy-MM-dd HH:mm');
+  const e = escapeHtml_;
+  const subject = (failure ? t('report_subject_failed') : t('report_subject_done')) + ' ' + job.subject;
+
+  let html = '<div style="font:14px/1.6 sans-serif">';
+  html += `<p>${e(t('report_intro', { when: when }))}</p>`;
+  html += '<div style="background:#f1f3f4;padding:10px;border-radius:6px;color:#444">';
+  html += `${e(t('result_subject'))}: ${e(job.subject)}<br>`;
+  html += `${e(t('result_sheet'))}: <a href="${e(ss.getUrl())}">${e(ss.getName())} / ${e(job.opts.sheetName)}</a><br>`;
+  html += `${e(t('result_from'))}: ${e(job.opts.senderName || '')} &lt;${e(job.opts.senderEmail || '')}&gt;</div>`;
+  if (failure) {
+    html += `<p style="color:#d93025"><b>${e(t('report_failed_reason', { error: failure.message }))}</b></p>`;
+  }
+  html += `<p>${e(t('result_summary', job.totals))}</p>`;
+  if (job.missingFields && job.missingFields.length) {
+    const fields = job.missingFields.map(f => '{{' + f + '}}').join(', ');
+    html += `<p style="color:#e37400">${e(t('result_missing', { fields: fields }))}</p>`;
+  }
+  if (job.errors.length) {
+    html += '<ul style="color:#d93025">' + job.errors.map(x => `<li>${e(x)}</li>`).join('') + '</ul>';
+  }
+  html += '</div>';
+
+  const me = myEmail_();
+  withRetry_(() => sendRawMime_(buildMime_({ from: me, to: me, subject: subject, html: html, plain: '' })));
+}
+
+function loadJobs_() {
+  const raw = PropertiesService.getUserProperties().getProperty(CONFIG.PROP_JOBS);
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveJobs_(jobs) {
+  PropertiesService.getUserProperties().setProperty(CONFIG.PROP_JOBS, JSON.stringify(jobs));
+}
+
+function deleteTrigger_(uid) {
+  ScriptApp.getProjectTriggers().forEach(tr => {
+    if (tr.getUniqueId() === uid) ScriptApp.deleteTrigger(tr);
+  });
+}
+
+/** The current user's address, also inside triggers. */
+function myEmail_() {
+  return Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
 }
 
 /** Fills subject, HTML body, plain body and inline images for one row. */
@@ -260,8 +484,8 @@ function renderMessage_(template, row, slideId, missing) {
  * Reading the sheet
  * ====================================================================== */
 
-function getSheet_(name) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+function getSheet_(name, ss) {
+  const sheet = (ss || SpreadsheetApp.getActiveSpreadsheet()).getSheetByName(name);
   if (!sheet) throw new Error(t('err_sheet_not_found', { name: name }));
   return sheet;
 }
@@ -340,6 +564,7 @@ function readTable_(sheet, createStatusColumns) {
         rowNumber: i + 2,
         email: String(cells[emailIdx]).trim(),
         sent: isSentStatus_(cells[statusIdx]),
+        error: /^\s*ERROR/i.test(String(cells[statusIdx])),
         pairs: pairs,
         lookup: buildLookup_(pairs),
       });
@@ -659,7 +884,9 @@ function formatAddress_(name, email) {
  * Result dialog
  * ====================================================================== */
 
-function showResultDialog_(opts, sheet, template, summary, log, isTest, tz) {
+/** HTML for the result dialog. r = executeMerge_() result. */
+function buildResultHtml_(r) {
+  const opts = r.opts, summary = r.summary, log = r.log, isTest = r.isTest, tz = r.tz;
   const color = { ok: '#1a73e8', skip: '#888', error: '#d93025' };
   const label = { ok: t('label_ok'), skip: t('label_skip'), error: t('label_error') };
   const now = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
@@ -667,8 +894,8 @@ function showResultDialog_(opts, sheet, template, summary, log, isTest, tz) {
 
   let html = '<div style="font:13px/1.6 sans-serif">';
   html += '<div style="background:#f1f3f4;padding:10px;border-radius:6px;color:#444">';
-  html += `${e(t('result_subject'))}: ${e(template.subject)}<br>`;
-  html += `${e(t('result_sheet'))}: ${e(sheet.getName())}<br>`;
+  html += `${e(t('result_subject'))}: ${e(r.subject)}<br>`;
+  html += `${e(t('result_sheet'))}: ${e(r.sheetName)}<br>`;
   html += `${e(t('result_from'))}: ${e(opts.senderName || '')} &lt;${e(opts.senderEmail || '')}&gt;<br>`;
   if (!isTest && opts.cc) html += `CC: ${e(opts.cc)}<br>`;
   if (!isTest && opts.bcc) html += `BCC: ${e(opts.bcc)}<br>`;
@@ -688,8 +915,7 @@ function showResultDialog_(opts, sheet, template, summary, log, isTest, tz) {
   });
   html += '</div></div>';
 
-  const out = HtmlService.createHtmlOutput(html).setWidth(540).setHeight(460);
-  SpreadsheetApp.getUi().showModalDialog(out, isTest ? t('result_title_test') : t('result_title_run'));
+  return html;
 }
 
 /* ======================================================================
@@ -708,7 +934,7 @@ function listSenders_() {
   } catch (e) {
     // Gmail API not available → fall back below
   }
-  const me = Session.getActiveUser().getEmail();
+  const me = myEmail_();
   return [{ email: me, name: '', primary: true }].concat(
     GmailApp.getAliases().map(a => ({ email: a, name: '', primary: false }))
   );

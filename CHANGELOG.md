@@ -33,6 +33,7 @@ Existing sheets keep working: `EMAIL_SENT` statuses and `{{Name}}`-style fields 
 
 ### Added
 
+- **Scheduled sending**: one-off time-driven triggers, a list with cancel in the sidebar, automatic continuation for long lists, and an emailed summary. Manual and scheduled runs share a script lock so they never overlap.
 - English / Korean UI (`i18n.gs`, `Lang_*.gs`), auto-detected from the Google account language, switchable in the sidebar.
 - Pre-send confirmation showing the number of recipients.
 - `Mail Merge Sent At` column with the time of the last successful send (created next to the status column; never overwrites existing data). Test emails no longer modify the sheet.
