@@ -38,6 +38,10 @@ Send personalised emails to everyone in a Google Sheet, using a Gmail draft as t
    (Alternatively add them under **Services (+)**.)
 4. Reload the spreadsheet.
 
+### Time zone
+
+Check **File → Settings → Time zone** in your spreadsheet. It is used for the draft dates in the sidebar, the `Mail Merge Sent At` column and the time in the scheduled-send email. (Scheduled sends themselves always run at the time you picked, in your computer's time zone.)
+
 ## Usage
 
 1. **Create a draft in Gmail.** Use the sheet's column headers as merge fields:

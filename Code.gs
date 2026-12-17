@@ -413,7 +413,7 @@ function rescheduleJob_(job, delayMs) {
 function sendScheduleReport_(job, failure) {
   const ss = SpreadsheetApp.openById(job.spreadsheetId);
   const tz = ss.getSpreadsheetTimeZone();
-  const when = Utilities.formatDate(new Date(job.at), tz, 'yyyy-MM-dd HH:mm');
+  const when = Utilities.formatDate(new Date(job.at), tz, 'yyyy-MM-dd HH:mm') + ' (' + tz + ')';
   const e = escapeHtml_;
   const subject = (failure ? t('report_subject_failed') : t('report_subject_done')) + ' ' + job.subject;
 
@@ -601,7 +601,9 @@ function markSent_(sheet, row, table, isTest) {
  * ====================================================================== */
 
 function listDrafts_() {
-  const tz = Session.getScriptTimeZone();
+  // Show dates in the spreadsheet's time zone (not the fixed script time zone in appsscript.json).
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = ss ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   return GmailApp.getDrafts().slice(0, CONFIG.MAX_DRAFTS).map(d => {
     const m = d.getMessage();
     const subject = m.getSubject() || t('draft_no_subject');
