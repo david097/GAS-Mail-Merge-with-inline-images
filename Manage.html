@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="<?= lang ?>">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <style>
+    body { font-family: -apple-system, 'Segoe UI', 'Noto Sans KR', 'Malgun Gothic', sans-serif; background: #f1f3f4; margin: 0; color: #202124; }
+    .card { max-width: 520px; margin: 32px auto; background: #fff; border-radius: 10px; padding: 24px; box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+    h1 { font-size: 20px; margin: 0 0 16px; color: #1a73e8; }
+    .info { background: #f8f9fa; border-radius: 6px; padding: 12px 14px; line-height: 1.7; font-size: 14px; word-break: break-all; }
+    .when { font-size: 18px; font-weight: bold; color: #174ea6; }
+    .section { margin-top: 20px; }
+    label { display: block; color: #5f6368; font-size: 13px; margin-bottom: 4px; }
+    input[type=datetime-local] { width: 100%; box-sizing: border-box; padding: 8px; font-size: 15px; border: 1px solid #dadce0; border-radius: 6px; }
+    button { margin-top: 10px; padding: 10px 18px; font-size: 14px; font-weight: bold; border-radius: 6px; border: 0; cursor: pointer; }
+    .primary { background: #1a73e8; color: #fff; }
+    .danger { background: #fce8e6; color: #c5221f; }
+    .danger.confirm { background: #d93025; color: #fff; }
+    button:disabled { opacity: .5; cursor: default; }
+    .hint { color: #80868b; font-size: 12px; margin-top: 6px; }
+    #status { margin-top: 16px; font-size: 14px; white-space: pre-line; }
+    #status.ok { color: #188038; } #status.err { color: #d93025; }
+    a { color: #1a73e8; }
+    .foot { text-align: center; color: #80868b; font-size: 11px; margin-bottom: 24px; }
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>📅 <?= s.manage_title ?></h1>
+
+  <? if (!job) { ?>
+    <p><?= s.manage_not_found ?></p>
+  <? } else { ?>
+    <div class="info">
+      <div class="when" id="when"></div>
+      <?= s.result_subject ?>: <?= job.subject ?><br>
+      <?= s.result_sheet ?>: <? if (job.sheetUrl) { ?><a href="<?= job.sheetUrl ?>" target="_blank"><?= job.bookName ?> / <?= job.sheetName ?></a><? } else { ?><?= job.sheetName ?><? } ?><br>
+      <?= s.result_from ?>: <?= job.senderName ?> &lt;<?= job.senderEmail ?>&gt;
+    </div>
+
+    <div id="actions">
+      <? if (job.continuing) { ?>
+        <p class="hint"><?= s.manage_running ?></p>
+      <? } else { ?>
+        <div class="section">
+          <label for="newAt"><?= s.manage_change_label ?></label>
+          <input type="datetime-local" id="newAt">
+          <button class="primary" id="saveBtn"><?= s.manage_save ?></button>
+        </div>
+        <div class="section">
+          <button class="danger" id="cancelBtn"><?= s.manage_cancel ?></button>
+          <div class="hint"><?= s.manage_other_changes ?></div>
+        </div>
+      <? } ?>
+    </div>
+  <? } ?>
+
+  <div id="status"></div>
+</div>
+<div class="foot">Mail Merge with inline images © David Sung</div>
+
+<script>
+  var S = <?!= JSON.stringify(s).replace(/</g, '\\u003c') ?>;
+  var JOB = <?!= JSON.stringify(job).replace(/</g, '\\u003c') ?>;
+  var JOB_ID = <?!= JSON.stringify(jobId) ?>;
+  var TOKEN = <?!= JSON.stringify(token) ?>;
+  var $ = function (id) { return document.getElementById(id); };
+
+  function tr(key, params) {
+    var text = S[key] !== undefined ? S[key] : key;
+    return text.replace(/\{(\w+)\}/g, function (m, k) {
+      return params && Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : m;
+    });
+  }
+  function setStatus(text, cls) { $('status').textContent = text || ''; $('status').className = cls || ''; }
+  function formatWhen(ms) {
+    return new Date(ms).toLocaleString(document.documentElement.lang || undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit'
+    });
+  }
+  function toInputValue(ms) {
+    var d = new Date(ms), pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function done(text) {
+    // After cancel/change, remove the controls so nothing is clicked twice.
+    if ($('actions')) $('actions').innerHTML = '';
+    setStatus(text, 'ok');
+  }
+  function fail(err) {
+    setStatus(err.message || String(err), 'err');
+    ['saveBtn', 'cancelBtn'].forEach(function (id) { if ($(id)) $(id).disabled = false; });
+  }
+
+  if (JOB) {
+    $('when').textContent = formatWhen(JOB.at);
+    if ($('newAt')) $('newAt').value = toInputValue(JOB.at);
+
+    if ($('saveBtn')) $('saveBtn').addEventListener('click', function () {
+      var v = $('newAt').value;
+      var at = v ? new Date(v).getTime() : 0;
+      if (!at) return setStatus(S.err_schedule_time_required, 'err');
+      this.disabled = true;
+      setStatus(S.loading);
+      google.script.run
+        .withSuccessHandler(function (job) {
+          JOB = job;
+          $('when').textContent = formatWhen(job.at);
+          $('saveBtn').disabled = false;
+          setStatus(tr('manage_changed', { when: formatWhen(job.at) }), 'ok');
+        })
+        .withFailureHandler(fail)
+        .webRescheduleScheduled(JOB_ID, TOKEN, at);
+    });
+
+    if ($('cancelBtn')) $('cancelBtn').addEventListener('click', function () {
+      var btn = this;
+      // Two-step: the first click arms the button, the second cancels.
+      if (!btn.classList.contains('confirm')) {
+        btn.classList.add('confirm');
+        btn.textContent = S.manage_cancel_confirm;
+        return;
+      }
+      btn.disabled = true;
+      setStatus(S.loading);
+      google.script.run
+        .withSuccessHandler(function () { $('when').style.textDecoration = 'line-through'; done(S.manage_cancelled); })
+        .withFailureHandler(fail)
+        .webCancelScheduled(JOB_ID, TOKEN);
+    });
+  }
+</script>
+</body>
+</html>

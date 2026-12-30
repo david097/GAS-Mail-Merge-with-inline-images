@@ -10,9 +10,10 @@ Send personalised emails to everyone in a Google Sheet, using a Gmail draft as t
 - **Inline images & attachments** are kept exactly as in the draft.
 - **Emoji-safe** — subject, body and sender name are sent as proper UTF-8 MIME via the Gmail API, so 🎄🎁 don't turn into `��`.
 - **Send from an alias** configured in Gmail ("Send mail as"), with Reply-To set to the same address.
-- **Test email** to yourself before sending to everyone.
+- **Preview and test email** — see the merged email in a dialog, or send one to yourself, before sending to everyone.
+- **Pre-send checks** — warns about merge fields missing from the sheet and duplicate addresses before you send.
 - **Resumable** — sent rows are marked `EMAIL_SENT`; failures are recorded per row and don't stop the run. Long lists stop safely before the 6-minute limit and continue on the next run.
-- **Scheduled sending** — pick a date and time; it runs on Google's servers and emails you a summary afterwards.
+- **Scheduled sending** — pick a date and time; you get a confirmation email, it runs on Google's servers, and a summary is emailed afterwards.
 - **Personalised slide image** (optional) — render the first slide of a Google Slides file per recipient and embed it with `{{SlideImage}}`.
 - **Multilingual UI** — English and Korean, auto-detected from the Google account language and switchable in the sidebar.
 
@@ -32,7 +33,7 @@ Send personalised emails to everyone in a Google Sheet, using a Gmail draft as t
    | File | Type |
    |---|---|
    | `Code.gs`, `i18n.gs`, `Lang_en.gs`, `Lang_ko.gs` | Script |
-   | `MailMerge.html`, `Manual_en.html`, `Manual_ko.html` | HTML |
+   | `MailMerge.html`, `Manage.html`, `Manual_en.html`, `Manual_ko.html` | HTML |
 
 3. **Project Settings → Show "appsscript.json" manifest file in editor**, then replace its content with [`appsscript.json`](appsscript.json). This enables the **Gmail API** and **Google Slides API** advanced services.
    (Alternatively add them under **Services (+)**.)
@@ -60,15 +61,17 @@ Check **File → Settings → Time zone** in your spreadsheet. It is used for th
    | Acme | Jane | jane@example.com | | |
 
 3. **▼Mail Merge▼ → Open Mail Merge**, choose the draft, sheet and From address.
-4. Choose **Send a test email** first and check it in your inbox.
+4. Check the line under the sheet (recipient count and warnings), click **Preview**, then choose **Send a test email** and check it in your inbox.
 5. Choose **Run mail merge** → **RUN**. The button shows how many people will receive it; click again to send.
 
 ### Results
 
 | Status | Meaning |
 |---|---|
-| `EMAIL_SENT` | Sent. This row is skipped next time — clear the cell to resend. (Case-insensitive: `Email_Sent` also counts.) |
+| `EMAIL_SENT` | Sent. This row is skipped next time. (Case-insensitive: `Email_Sent` also counts.) |
 | `ERROR: …` | Failed, with the reason. Fix it and click RUN again. |
+
+**Resending:** to send again to *everyone*, tick **Also resend to people already sent to** before RUN (statuses are reset when sending starts; the box unticks itself afterwards). To resend to *a few people*, select their rows and use **▼Mail Merge▼ → Clear send status of selected rows**.
 
 The **`Mail Merge Sent At`** column (created next to the status column) records the time of the last successful send. Test emails don't change the sheet.
 
@@ -76,7 +79,7 @@ The **`Mail Merge Sent At`** column (created next to the status column) records 
 
 1. Choose **Schedule mail merge**, pick the date and time, click **SCHEDULE**, then click again to confirm.
 2. You can close the spreadsheet. The send runs on Google's servers and may start a few minutes after the chosen time.
-3. Scheduled sends are listed at the bottom of the sidebar, where you can **Cancel** them.
+3. A **confirmation email** with the details arrives. Scheduled sends are also listed at the bottom of the sidebar, where you can **Cancel** them.
 4. When it finishes, a summary (sent / skipped / failed) is emailed to you. Long lists continue automatically in follow-up runs.
 
 Notes: the draft and the recipient sheet are read **at send time** — edits made before then are included, and a deleted draft makes the send fail (you'll get an email). Up to 10 scheduled sends, at most 60 days ahead. The first time you schedule, Google asks for one extra permission (to manage triggers).
@@ -114,10 +117,27 @@ i18n.gs           Translation helper t(), language detection and selection
 Lang_en.gs        English strings (default / fallback)
 Lang_ko.gs        Korean strings
 MailMerge.html    Sidebar UI (HtmlService template)
+Manage.html       Change/cancel page for a scheduled send (optional web app)
 Manual_en.html    In-app manual (English)
 Manual_ko.html    In-app manual (Korean)
-appsscript.json   Manifest: V8 runtime, Gmail & Slides advanced services
+appsscript.json   Manifest: V8 runtime, Gmail & Slides advanced services, web app access "Only myself"
 ```
+
+## Advanced: change or cancel from the confirmation email (optional)
+
+By default you change or cancel a scheduled send in the sidebar. If you deploy the script as a **web app**, the confirmation email also gets a **Change or cancel** button that opens a small page where you can move the send time or cancel it.
+
+1. In the Apps Script editor: **Deploy → New deployment** → type **Web app**.
+2. **Execute as: Me**, **Who has access: Only myself** (these are also the defaults in `appsscript.json`). Click **Deploy**.
+3. Schedule a send again — the next confirmation email contains the button.
+
+Please note:
+
+- ⚠️ **Keep access on "Only myself".** The page runs with your permissions; "Anyone" would let anyone holding a link change your schedule.
+- Opening the link changes nothing by itself — you must press a button (cancel needs two clicks), so mail scanners that pre-open links can't cancel a send. Each link carries a random token and stops working once the send is done or cancelled.
+- After updating the code, update the deployment: **Deploy → Manage deployments → Edit → Version: New version**. Creating a *new* deployment changes the URL, and links in older emails stop working.
+- If you're signed in to several Google accounts in one browser, the page may say "Sorry, unable to open the file". Open it in a browser profile or private window signed in to the account that owns the sheet.
+- Without a web app deployment everything else works the same; the email simply has an **Open the spreadsheet** link instead.
 
 ## Changelog
 

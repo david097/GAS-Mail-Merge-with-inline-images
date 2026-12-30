@@ -19,6 +19,7 @@
     #status.err { color: #d93025; }
     #status.warn { color: #e37400; }
     #status.ok { color: #188038; }
+    #sheetHint.warn { color: #e37400; white-space: pre-line; }
     .hidden { display: none; }
     input[type=datetime-local] { width: 100%; box-sizing: border-box; padding: 4px; }
     #scheduledBox { margin-top: 14px; border-top: 1px solid #eee; padding-top: 8px; }
@@ -57,6 +58,7 @@
     <div class="block">
       <label class="title" for="sheet"><?= s.sheet_label ?></label>
       <select id="sheet"></select>
+      <div class="hint" id="sheetHint"></div>
     </div>
 
     <div class="block">
@@ -98,6 +100,7 @@
         <div><input type="radio" id="modeRun" name="mode" value="run" checked> <label for="modeRun"><?= s.mode_run ?></label></div>
         <div><input type="radio" id="modeSchedule" name="mode" value="schedule"> <label for="modeSchedule"><?= s.mode_schedule ?></label></div>
       </fieldset>
+      <div id="resendBox" style="margin-top:6px"><label><input type="checkbox" id="resendAll"> <?= s.resend_label ?></label></div>
       <div id="scheduleBox" class="hidden" style="margin-top:8px">
         <label class="title" for="scheduleAt"><?= s.schedule_at_label ?></label>
         <input type="datetime-local" id="scheduleAt">
@@ -107,6 +110,7 @@
 
     <div class="block">
       <button type="button" id="runBtn" class="action"><?= s.btn_run ?></button>
+      <button type="button" id="previewBtn"><?= s.btn_preview ?></button>
       <button type="button" id="resetBtn"><?= s.btn_reset ?></button>
       <div id="status"></div>
     </div>
@@ -190,8 +194,10 @@
       senders = data.senders;
       fillSelect($('senderEmail'), senders, function (s) { return s.email; }, function (s) { return s.email; });
       $('senderName').value = data.senderName || '';
+      restoreLast(data.last || {});
       renderScheduled(data.scheduled || []);
       setStatus('');
+      refreshSummary();
     });
   }
 
@@ -216,9 +222,11 @@
     var m = mode();
     $('runBtn').textContent = m === 'test' ? S.btn_test : m === 'schedule' ? S.btn_schedule : S.btn_run;
     $('scheduleBox').className = m === 'schedule' ? '' : 'hidden';
+    $('resendBox').className = m === 'test' ? 'hidden' : '';
   }
 
   function collect() {
+    var m = mode();
     return {
       draftId: $('draft').value,
       sheetName: $('sheet').value,
@@ -227,7 +235,8 @@
       cc: $('cc').value.trim(),
       bcc: $('bcc').value.trim(),
       mode: mode(),
-      slideUrl: $('useSlide').checked ? $('slide').value : ''
+      slideUrl: $('useSlide').checked ? $('slide').value : '',
+      resendAll: m !== 'test' && $('resendAll').checked
     };
   }
 
@@ -242,7 +251,9 @@
         msg += '\n' + tr('result_missing', { fields: r.missingFields.map(function (f) { return '{{' + f + '}}'; }).join(', ') });
       }
       setStatus(msg, r.failed || r.stoppedEarly || hasMissing ? 'warn' : 'ok');
+      $('resendAll').checked = false; // never resend the same batch twice by accident
       resetRunButton();
+      refreshSummary();
     });
   }
 
@@ -255,17 +266,85 @@
 
     // Show how many people will receive the email, then require a second click.
     $('runBtn').disabled = true;
-    call('getSendPreview', [opts.sheetName], function (p) {
+    call('getSendPreview', [opts.sheetName, opts.draftId], function (p) {
       $('runBtn').disabled = false;
-      if (!p.pending) {
+      var n = targetCount(p, opts.resendAll);
+      if (!n) {
         setStatus(tr('nothing_to_send', { sent: p.sent, invalid: p.invalid }), 'warn');
         return;
       }
       confirmPending = true;
-      $('runBtn').textContent = tr('btn_confirm', { n: p.pending });
-      setStatus(tr('confirm_text', { n: p.pending, sent: p.sent, invalid: p.invalid }), 'warn');
+      $('runBtn').textContent = tr('btn_confirm', { n: n });
+      setStatus(tr('confirm_text', { n: n, sent: opts.resendAll ? 0 : p.sent, invalid: p.invalid }) + warningsText(p, opts.resendAll), 'warn');
     });
   });
+
+  /* ---------- Pre-send checks, preview, remembered settings ---------- */
+
+  /** How many will receive it, taking "resend to people already sent to" into account. */
+  function targetCount(p, resend) { return resend ? p.pending + (p.sentValid || 0) : p.pending; }
+
+  /** Extra warning lines (missing merge fields, duplicate addresses) for a getSendPreview result. */
+  function warningsText(p, resend) {
+    var lines = '';
+    if (resend && p.sentValid) lines += '\n' + tr('resend_line', { m: p.sentValid });
+    if (!resend && p.sentValid) lines += '\n' + tr('skip_sent_hint', { m: p.sentValid });
+    var dups = resend ? (p.duplicatesAll || []) : (p.duplicates || []);
+    if (p.missingFields && p.missingFields.length) {
+      lines += '\n' + tr('warn_missing', { fields: p.missingFields.map(function (f) { return '{{' + f + '}}'; }).join(', ') });
+    }
+    if (dups.length) {
+      lines += '\n' + tr('warn_duplicates', { n: dups.length, list: dups.slice(0, 3).join(', ') + (dups.length > 3 ? '…' : '') });
+    }
+    return lines;
+  }
+
+  /** Shows the recipient count (and warnings) under the sheet selector. */
+  var summarySeq = 0;
+  function refreshSummary() {
+    var sheet = $('sheet').value, draft = $('draft').value, seq = ++summarySeq;
+    if (!sheet) return;
+    $('sheetHint').textContent = S.loading;
+    $('sheetHint').className = 'hint';
+    google.script.run
+      .withSuccessHandler(function (p) {
+        if (seq !== summarySeq) return; // a newer request is on its way
+        var w = warningsText(p, $('resendAll').checked && mode() !== 'test');
+        $('sheetHint').textContent = tr('sheet_summary', { n: p.pending, sent: p.sent, invalid: p.invalid }) + w;
+        $('sheetHint').className = 'hint' + (w ? ' warn' : '');
+      })
+      .withFailureHandler(function (err) {
+        if (seq !== summarySeq) return;
+        $('sheetHint').textContent = err.message || String(err);
+        $('sheetHint').className = 'hint warn';
+      })
+      .getSendPreview(sheet, draft);
+  }
+
+  /** Re-selects the draft, From address and CC/BCC used last time (if still available). */
+  function restoreLast(last) {
+    function pick(sel, value) {
+      if (!value) return;
+      for (var i = 0; i < sel.options.length; i++) {
+        if (sel.options[i].value === value) { sel.selectedIndex = i; return; }
+      }
+    }
+    pick($('draft'), last.draftId);
+    pick($('senderEmail'), last.senderEmail);
+    var s = senders.filter(function (x) { return x.email === $('senderEmail').value; })[0];
+    if (s && s.name && !$('senderName').value) $('senderName').value = s.name;
+    if (last.cc) $('cc').value = last.cc;
+    if (last.bcc) $('bcc').value = last.bcc;
+  }
+
+  $('previewBtn').addEventListener('click', function () {
+    var opts = collect();
+    if (!opts.draftId) return setStatus(S.err_no_draft_selected, 'err');
+    setStatus(S.loading);
+    call('showPreview', [opts], function () { setStatus(''); });
+  });
+
+  ['sheet', 'draft', 'resendAll'].forEach(function (id) { $(id).addEventListener('change', refreshSummary); });
 
   /* ---------- Scheduled sending ---------- */
 
@@ -290,6 +369,7 @@
       setStatus(S.scheduling);
       call('scheduleMailMerge', [opts, at], function (list) {
         renderScheduled(list);
+        $('resendAll').checked = false;
         resetRunButton();
         setStatus(tr('scheduled_ok', { when: formatWhen(at) }), 'ok');
       });
@@ -298,15 +378,16 @@
 
     // Show who will receive it and when, then require a second click.
     $('runBtn').disabled = true;
-    call('getSendPreview', [opts.sheetName], function (p) {
+    call('getSendPreview', [opts.sheetName, opts.draftId], function (p) {
       $('runBtn').disabled = false;
-      if (!p.pending) {
+      var n = targetCount(p, opts.resendAll);
+      if (!n) {
         setStatus(tr('nothing_to_send', { sent: p.sent, invalid: p.invalid }), 'warn');
         return;
       }
       confirmPending = true;
-      $('runBtn').textContent = tr('btn_confirm_schedule', { n: p.pending });
-      setStatus(tr('confirm_schedule', { n: p.pending, when: formatWhen(at), sent: p.sent, invalid: p.invalid }), 'warn');
+      $('runBtn').textContent = tr('btn_confirm_schedule', { n: n });
+      setStatus(tr('confirm_schedule', { n: n, when: formatWhen(at), sent: opts.resendAll ? 0 : p.sent, invalid: p.invalid }) + warningsText(p, opts.resendAll), 'warn');
     });
   }
 
@@ -350,7 +431,7 @@
   }
 
   // Any change cancels a pending confirmation.
-  ['draft', 'sheet', 'senderEmail', 'modeTest', 'modeRun', 'modeSchedule', 'scheduleAt'].forEach(function (id) {
+  ['draft', 'sheet', 'senderEmail', 'modeTest', 'modeRun', 'modeSchedule', 'scheduleAt', 'resendAll'].forEach(function (id) {
     $(id).addEventListener('change', function () { resetRunButton(); setStatus(''); });
   });
 
@@ -393,6 +474,7 @@
   $('useSlide').checked = false;
   $('slideBox').className = 'hidden';
   $('scheduleAt').value = defaultScheduleValue();
+  $('resendAll').checked = false;
 
   load();
 </script>

@@ -27,6 +27,7 @@ const CONFIG = {
   TIME_LIMIT_MS: 5 * 60 * 1000, // stop safely before Apps Script's 6-minute execution limit
   SLIDE_CID: 'mm_slide_image',
   PROP_SENDER_NAME: 'mm_sender_name',
+  PROP_LAST: 'mm_last_settings',
   // Scheduled sending
   PROP_JOBS: 'mm_scheduled_jobs',
   MAX_SCHEDULED: 10,                          // Apps Script allows 20 triggers per user per script
@@ -45,6 +46,7 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu(CONFIG.MENU_NAME)
     .addItem(t('menu_open'), 'showSidebar')
+    .addItem(t('menu_clear_status'), 'clearSelectedStatus')
     .addItem(t('menu_clear'), 'clearSheet')
     .addSeparator()
     .addItem(t('menu_manual'), 'showManual')
@@ -73,6 +75,37 @@ function showManual() {
 }
 
 /** Clears everything below the header row of the active sheet. */
+/**
+ * Clears "Mail Merge Status" and "Mail Merge Sent At" for the selected rows,
+ * so those people are sent to again on the next run.
+ */
+function clearSelectedStatus() {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = SpreadsheetApp.getActiveSheet();
+  const lastCol = Math.max(sheet.getLastColumn(), 1);
+  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(h => String(h).trim());
+  const statusCol = headers.indexOf(CONFIG.STATUS_HEADER) + 1;
+  const sentAtCol = headers.indexOf(CONFIG.SENT_AT_HEADER) + 1;
+
+  const rows = {};
+  const list = sheet.getActiveRangeList();
+  (list ? list.getRanges() : []).forEach(r => {
+    for (let i = r.getRow(); i <= r.getLastRow(); i++) if (i >= 2 && i <= sheet.getLastRow()) rows[i] = true;
+  });
+  const rowNumbers = Object.keys(rows).map(Number);
+  if (!statusCol || !rowNumbers.length) {
+    ui.alert(t('clear_status_title'), t('clear_status_none'), ui.ButtonSet.OK);
+    return;
+  }
+  const answer = ui.alert(t('clear_status_title'), t('clear_status_confirm', { n: rowNumbers.length }), ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return;
+  rowNumbers.forEach(r => {
+    sheet.getRange(r, statusCol).clearContent();
+    if (sentAtCol) sheet.getRange(r, sentAtCol).clearContent();
+  });
+  SpreadsheetApp.getActiveSpreadsheet().toast(t('clear_status_done', { n: rowNumbers.length }), 'Mail Merge', 4);
+}
+
 function clearSheet() {
   const ui = SpreadsheetApp.getUi();
   const sheet = SpreadsheetApp.getActiveSheet();
@@ -97,6 +130,7 @@ function getSidebarData() {
     activeSheet: ss.getActiveSheet().getName(),
     senderName: getDefaultSenderName_(senders),
     scheduled: listScheduled(),
+    last: loadLastSettings_(),
   };
 }
 
@@ -127,15 +161,105 @@ function createSlide() {
 }
 
 /** Pre-send check: how many rows will be sent / were already sent / have an invalid address. */
-function getSendPreview(sheetName) {
+function getSendPreview(sheetName, draftId) {
   const table = readTable_(getSheet_(sheetName), false);
   let pending = 0, sent = 0, invalid = 0;
+  const seen = {}, duplicates = {};
+  let sentValid = 0;
+  const seenAll = {}, duplicatesAll = {};
   table.rows.forEach(r => {
+    if (isValidEmail_(r.email)) {
+      const k = r.email.toLowerCase();
+      if (seenAll[k]) duplicatesAll[k] = true;
+      seenAll[k] = true;
+      if (r.sent) sentValid++;
+    }
     if (r.sent) sent++;
     else if (!isValidEmail_(r.email)) invalid++;
-    else pending++;
+    else {
+      pending++;
+      const key = r.email.toLowerCase();
+      if (seen[key]) duplicates[key] = true;
+      seen[key] = true;
+    }
   });
-  return { pending: pending, sent: sent, invalid: invalid };
+  // Merge fields used in the draft but missing from the sheet (would be sent blank).
+  let missingFields = [];
+  if (draftId) {
+    try {
+      missingFields = findMissingFields_(loadTemplate_(draftId), table.headers);
+    } catch (e) {
+      // draft problems are reported when sending
+    }
+  }
+  return {
+    pending: pending, sent: sent, invalid: invalid, sentValid: sentValid,
+    duplicates: Object.keys(duplicates), duplicatesAll: Object.keys(duplicatesAll), missingFields: missingFields,
+  };
+}
+
+/** {{fields}} in the template's subject/body that no column header matches. */
+function findMissingFields_(template, headers) {
+  const lookup = buildLookup_(headers.filter(Boolean).map(h => [h, 'x']));
+  const missing = {};
+  [template.subject, template.html, template.plain].forEach(text => {
+    fillTemplate_(text, lookup, { html: false, missing: missing });
+  });
+  return Object.keys(missing);
+}
+
+/**
+ * Opens a dialog with the email as the first pending recipient would receive it
+ * (subject, body, inline images and attachment names). Nothing is sent.
+ */
+function showPreview(opts) {
+  if (!opts.draftId) throw new Error(t('err_no_draft_selected'));
+  const table = readTable_(getSheet_(opts.sheetName), false);
+  const row = table.rows.filter(r => !r.sent && isValidEmail_(r.email))[0] || table.rows[0];
+  if (!row) throw new Error(t('err_no_rows'));
+  const template = loadTemplate_(opts.draftId);
+  const missing = {};
+  const subject = fillTemplate_(template.subject, row.lookup, { html: false, missing: missing });
+  let body = fillTemplate_(template.html, row.lookup, { html: true, missing: missing });
+  // Show inline images by turning cid: references into data URIs.
+  template.inline.forEach(img => {
+    const uri = 'data:' + (img.blob.getContentType() || 'image/png') + ';base64,' + Utilities.base64Encode(img.blob.getBytes());
+    body = body.split('cid:' + img.cid).join(uri);
+  });
+
+  const e = escapeHtml_;
+  const files = template.attachments.map(b => b.getName()).join(', ');
+  let html = '<div style="font:13px/1.6 sans-serif">';
+  html += '<div style="background:#f1f3f4;padding:10px;border-radius:6px;color:#333">';
+  html += `${e(t('preview_to'))}: <b>${e(row.email)}</b> ${e(t('preview_row', { row: row.rowNumber }))}<br>`;
+  html += `${e(t('result_from'))}: ${e(opts.senderName || '')} &lt;${e(opts.senderEmail || '')}&gt;<br>`;
+  html += `${e(t('result_subject'))}: <b>${e(subject)}</b>`;
+  if (files) html += `<br>${e(t('preview_attachments'))}: ${e(files)}`;
+  html += '</div>';
+  const missingList = Object.keys(missing);
+  if (missingList.length) {
+    html += `<p style="color:#e37400">${e(t('warn_missing', { fields: missingList.map(f => '{{' + f + '}}').join(', ') }))}</p>`;
+  }
+  if (opts.slideUrl && template.usesSlideImage) html += `<p style="color:#5f6368">${e(t('preview_slide_note'))}</p>`;
+  html += `<iframe sandbox="" style="width:100%;height:400px;border:1px solid #dadce0;border-radius:6px;margin-top:8px" srcdoc="${e(body)}"></iframe>`;
+  html += '</div>';
+  const out = HtmlService.createHtmlOutput(html).setWidth(680).setHeight(600);
+  SpreadsheetApp.getUi().showModalDialog(out, t('preview_title'));
+}
+
+/* ---------- Remember the last used settings (per user) ---------- */
+
+function saveLastSettings_(opts) {
+  const keep = { draftId: opts.draftId, senderEmail: opts.senderEmail, cc: opts.cc || '', bcc: opts.bcc || '' };
+  PropertiesService.getUserProperties().setProperty(CONFIG.PROP_LAST, JSON.stringify(keep));
+}
+
+function loadLastSettings_() {
+  try {
+    return JSON.parse(PropertiesService.getUserProperties().getProperty(CONFIG.PROP_LAST) || '{}');
+  } catch (e) {
+    return {};
+  }
 }
 
 /**
@@ -148,6 +272,7 @@ function startMailMerge(opts) {
   if (!lock.tryLock(1000)) throw new Error(t('err_busy'));
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    saveLastSettings_(opts);
     ss.toast(opts.mode === 'test' ? t('toast_test') : t('toast_run'), 'Mail Merge', -1);
     const r = executeMerge_(opts, ss);
     ss.toast(t('toast_done'), 'Mail Merge', 3);
@@ -179,6 +304,7 @@ function executeMerge_(opts, ss) {
 
   const sheet = getSheet_(opts.sheetName, ss);
   const table = readTable_(sheet, !isTest); // test mode never modifies the sheet
+  if (!isTest && opts.resendAll) resetStatuses_(sheet, table); // "send again to people already sent to"
   const template = loadTemplate_(opts.draftId);
   const cc = parseAddressList_(opts.cc, 'CC');
   const bcc = parseAddressList_(opts.bcc, 'BCC');
@@ -284,7 +410,7 @@ function scheduleMailMerge(opts, atMs) {
   if (typeof Gmail === 'undefined') throw new Error(t('err_gmail_service'));
   if (!opts.draftId) throw new Error(t('err_no_draft_selected'));
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  readTable_(getSheet_(opts.sheetName, ss), false);
+  const table = readTable_(getSheet_(opts.sheetName, ss), false);
   const template = loadTemplate_(opts.draftId);
   parseAddressList_(opts.cc, 'CC');
   parseAddressList_(opts.bcc, 'BCC');
@@ -302,6 +428,7 @@ function scheduleMailMerge(opts, atMs) {
     lang: getLang_(),
     subject: template.subject || t('draft_no_subject'),
     continuing: false,
+    token: Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, ''), // secret for the manage link
     totals: { sent: 0, skipped: 0, failed: 0 },
     errors: [],
     opts: {
@@ -312,10 +439,20 @@ function scheduleMailMerge(opts, atMs) {
       cc: opts.cc,
       bcc: opts.bcc,
       slideUrl: opts.slideUrl || '',
+      resendAll: !!opts.resendAll,
       mode: 'run',
     },
   };
   saveJobs_(jobs);
+  saveLastSettings_(opts);
+
+  // Confirmation email with a change/cancel link. Never let a mail problem undo the schedule.
+  const pending = table.rows.filter(r => !r.sent && isValidEmail_(r.email)).length;
+  try {
+    sendScheduleConfirmation_(jobs[id], pending, false);
+  } catch (err) {
+    console.error('Could not send the schedule confirmation: ' + err.message);
+  }
   return listScheduled();
 }
 
@@ -367,7 +504,8 @@ function runScheduledMailMerge(e) {
   let failure = null;
   try {
     const ss = SpreadsheetApp.openById(job.spreadsheetId);
-    const opts = Object.assign({}, job.opts, { skipErrorRows: job.continuing });
+    // Continuation runs must not clear the statuses again (that would resend the first batch).
+    const opts = Object.assign({}, job.opts, { skipErrorRows: job.continuing, resendAll: !!job.opts.resendAll && !job.continuing });
     result = executeMerge_(opts, ss);
   } catch (err) {
     failure = err;
@@ -438,6 +576,161 @@ function sendScheduleReport_(job, failure) {
 
   const me = myEmail_();
   withRetry_(() => sendRawMime_(buildMime_({ from: me, to: me, subject: subject, html: html, plain: '' })));
+}
+
+/* ======================================================================
+ * Confirmation email and the change/cancel page (web app)
+ *
+ * The link in the email opens this script's web app (Deploy > New deployment > Web app,
+ * "Execute as: Me", "Who has access: Only myself"). Opening the link changes nothing:
+ * the page shows the schedule and the user must press a button, so mail scanners that
+ * prefetch links can't cancel anything. Each job has a random token checked on every action.
+ * Without a web app deployment, the email simply links to the spreadsheet instead.
+ * ====================================================================== */
+
+/** The deployed web app URL, or '' if the script isn't deployed as a web app. */
+function webAppUrl_() {
+  try {
+    return ScriptApp.getService().getUrl() || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function manageLink_(job) {
+  const base = webAppUrl_();
+  return base ? base + '?job=' + encodeURIComponent(job.id) + '&token=' + encodeURIComponent(job.token) : '';
+}
+
+/** Emails the details of a scheduled send, with a change/cancel button when the web app is deployed. */
+function sendScheduleConfirmation_(job, pending, changed) {
+  const ss = SpreadsheetApp.openById(job.spreadsheetId);
+  const tz = ss.getSpreadsheetTimeZone();
+  const when = Utilities.formatDate(new Date(job.at), tz, 'yyyy-MM-dd HH:mm') + ' (' + tz + ')';
+  const e = escapeHtml_;
+  const link = manageLink_(job);
+  const subject = (changed ? t('confirm_subject_changed') : t('confirm_subject')) + ' ' + when + ' · ' + job.subject;
+  const btn = 'display:inline-block;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:bold;';
+
+  let html = '<div style="font:14px/1.6 sans-serif">';
+  html += `<p>${e(changed ? t('confirm_intro_changed') : t('confirm_intro'))}</p>`;
+  html += '<div style="background:#f1f3f4;padding:12px;border-radius:6px;color:#333">';
+  html += `<b>${e(t('confirm_when'))}: ${e(when)}</b><br>`;
+  html += `${e(t('result_subject'))}: ${e(job.subject)}<br>`;
+  html += `${e(t('result_sheet'))}: ${e(ss.getName())} / ${e(job.opts.sheetName)}<br>`;
+  if (pending !== null && pending !== undefined) html += `${e(t('confirm_recipients', { n: pending }))}<br>`;
+  html += `${e(t('result_from'))}: ${e(job.opts.senderName || '')} &lt;${e(job.opts.senderEmail || '')}&gt;`;
+  if (job.opts.cc) html += `<br>CC: ${e(job.opts.cc)}`;
+  if (job.opts.bcc) html += `<br>BCC: ${e(job.opts.bcc)}`;
+  if (job.opts.resendAll) html += `<br><b>${e(t('resend_mail_note'))}</b>`;
+  html += '</div><p>';
+  if (link) {
+    html += `<a href="${e(link)}" style="${btn}background:#1a73e8;color:#fff">${e(t('confirm_manage_button'))}</a> &nbsp; `;
+  }
+  html += `<a href="${e(ss.getUrl())}" style="${btn}background:#e8f0fe;color:#1a73e8">${e(t('confirm_open_sheet'))}</a></p>`;
+  html += `<p style="color:#5f6368;font-size:12px">${e(t('confirm_note'))}`;
+  if (!link) html += '<br>' + e(t('confirm_no_webapp'));
+  html += '</p></div>';
+
+  const me = myEmail_();
+  withRetry_(() => sendRawMime_(buildMime_({ from: me, to: me, subject: subject, html: html, plain: '' })));
+}
+
+/** Web app entry point: the change/cancel page for one scheduled send. */
+function doGet(e) {
+  const p = (e && e.parameter) || {};
+  const job = findJobByToken_(p.job, p.token);
+  if (job) currentLang_ = job.lang || null;
+  const lang = getLang_();
+  const tpl = HtmlService.createTemplateFromFile('Manage');
+  tpl.lang = lang;
+  tpl.s = getStrings_(lang);
+  tpl.job = job ? publicJob_(job) : null;
+  tpl.jobId = job ? job.id : '';
+  tpl.token = job ? job.token : '';
+  return tpl.evaluate()
+    .setTitle('Mail Merge · ' + t('manage_title'))
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/** Cancels a job from the web page. Returns {ok:true}. */
+function webCancelScheduled(id, token) {
+  const job = findJobByToken_(id, token);
+  if (!job) throw new Error(t('manage_not_found'));
+  currentLang_ = job.lang || null;
+  if (job.continuing) throw new Error(t('manage_running'));
+  cancelScheduled(job.id);
+  return { ok: true };
+}
+
+/** Moves a job to a new time from the web page. Returns the updated public job. */
+function webRescheduleScheduled(id, token, atMs) {
+  const job = findJobByToken_(id, token);
+  if (!job) throw new Error(t('manage_not_found'));
+  currentLang_ = job.lang || null;
+  if (job.continuing) throw new Error(t('manage_running'));
+  const at = Number(atMs);
+  if (!at) throw new Error(t('err_schedule_time_required'));
+  if (at < Date.now() + CONFIG.SCHEDULE_MIN_LEAD_MS) throw new Error(t('err_schedule_too_soon'));
+  if (at > Date.now() + CONFIG.SCHEDULE_MAX_AHEAD_MS) throw new Error(t('err_schedule_too_far'));
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10 * 1000);
+  try {
+    const jobs = loadJobs_();
+    const current = jobs[job.id];
+    if (!current) throw new Error(t('manage_not_found'));
+    deleteTrigger_(current.triggerId);
+    current.triggerId = ScriptApp.newTrigger('runScheduledMailMerge').timeBased().at(new Date(at)).create().getUniqueId();
+    current.at = at;
+    saveJobs_(jobs);
+    try {
+      sendScheduleConfirmation_(current, null, true);
+    } catch (err) {
+      console.error('Could not send the change confirmation: ' + err.message);
+    }
+    return publicJob_(current);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Finds a job only when both the id and its secret token match. */
+function findJobByToken_(id, token) {
+  if (!id || !token) return null;
+  const job = loadJobs_()[String(id)];
+  if (!job || !job.token || !safeEqual_(String(token), job.token)) return null;
+  return job;
+}
+
+/** Constant-time string comparison for the token. */
+function safeEqual_(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/** Job fields that are safe to show on the page (no token). */
+function publicJob_(job) {
+  let sheetUrl = '', bookName = '';
+  try {
+    const ss = SpreadsheetApp.openById(job.spreadsheetId);
+    sheetUrl = ss.getUrl();
+    bookName = ss.getName();
+  } catch (e) {
+    // spreadsheet removed: show what we have
+  }
+  return {
+    at: job.at,
+    subject: job.subject,
+    sheetName: job.opts.sheetName,
+    bookName: bookName,
+    sheetUrl: sheetUrl,
+    senderName: job.opts.senderName || '',
+    senderEmail: job.opts.senderEmail || '',
+    continuing: !!job.continuing,
+  };
 }
 
 function loadJobs_() {
@@ -585,6 +878,15 @@ function isSentStatus_(value) {
 function setStatus_(sheet, row, statusCol, text, isTest) {
   if (isTest) return;
   sheet.getRange(row.rowNumber, statusCol).setValue(String(text).slice(0, 300));
+}
+
+/** Clears the status and sent-at cells of every data row (resend to everyone). */
+function resetStatuses_(sheet, table) {
+  const last = sheet.getLastRow();
+  if (last < 2) return;
+  sheet.getRange(2, table.statusCol, last - 1, 1).clearContent();
+  if (table.sentAtCol > 0) sheet.getRange(2, table.sentAtCol, last - 1, 1).clearContent();
+  table.rows.forEach(r => { r.sent = false; r.error = false; });
 }
 
 /** Marks a row as sent and records the send time (success only; never in test mode). */
