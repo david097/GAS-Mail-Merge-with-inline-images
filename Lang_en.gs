@@ -119,7 +119,7 @@ LANGS.en = {
   confirm_manage_button: 'Change or cancel',
   confirm_open_sheet: 'Open the spreadsheet',
   confirm_note: 'It may start a few minutes late. The draft and recipient sheet are read at send time, so keep the draft in Gmail until then.',
-  confirm_no_webapp: 'Tip: deploy the script as a web app (Deploy > New deployment > Web app, access "Only myself") to get a change/cancel button in this email.',
+  confirm_no_webapp: 'Tip: deploy the script as a web app (Deploy > New deployment > Web app, access "Only myself") and paste its URL in the menu "Set web app URL" to get a change/cancel button in this email.',
   manage_title: 'Scheduled mail merge',
   manage_not_found: 'This scheduled send no longer exists. It may have been sent or cancelled already.',
   manage_running: 'This send is already in progress and can no longer be changed or cancelled.',
@@ -150,4 +150,12 @@ LANGS.en = {
   resend_line: '↻ Includes {m} people already sent to (their status is reset when sending starts).',
   skip_sent_hint: 'ℹ {m} people with an earlier send record (EMAIL_SENT) will be skipped. Sending a new email to everyone? Tick "Also resend to people already sent to".',
   resend_mail_note: 'Resend: also sends to people already sent to.',
+  // Web app URL setting
+  menu_webapp: 'Set web app URL (email buttons)',
+  webapp_title: 'Web app URL',
+  webapp_prompt: 'Paste the web app URL from Deploy > Manage deployments (it ends with /exec). Leave empty to turn the email button off.\n\nCurrent: {current}',
+  webapp_none: 'not set',
+  webapp_saved: 'Saved. Confirmation emails for new schedules will include the change/cancel button.',
+  webapp_cleared: 'Cleared. Confirmation emails will link to the spreadsheet instead.',
+  webapp_invalid: 'That is not a web app URL. Copy the URL shown under Deploy > Manage deployments > Web app (https://script.google.com/…/exec).',
 };

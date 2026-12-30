@@ -28,6 +28,7 @@ const CONFIG = {
   SLIDE_CID: 'mm_slide_image',
   PROP_SENDER_NAME: 'mm_sender_name',
   PROP_LAST: 'mm_last_settings',
+  PROP_WEBAPP_URL: 'mm_webapp_url',
   // Scheduled sending
   PROP_JOBS: 'mm_scheduled_jobs',
   MAX_SCHEDULED: 10,                          // Apps Script allows 20 triggers per user per script
@@ -47,6 +48,7 @@ function onOpen() {
     .createMenu(CONFIG.MENU_NAME)
     .addItem(t('menu_open'), 'showSidebar')
     .addItem(t('menu_clear_status'), 'clearSelectedStatus')
+    .addItem(t('menu_webapp'), 'setWebAppUrl')
     .addItem(t('menu_clear'), 'clearSheet')
     .addSeparator()
     .addItem(t('menu_manual'), 'showManual')
@@ -447,7 +449,8 @@ function scheduleMailMerge(opts, atMs) {
   saveLastSettings_(opts);
 
   // Confirmation email with a change/cancel link. Never let a mail problem undo the schedule.
-  const pending = table.rows.filter(r => !r.sent && isValidEmail_(r.email)).length;
+  // Recipients at send time: with "resend" the already-sent rows are reset first, so they count too.
+  const pending = table.rows.filter(r => (opts.resendAll || !r.sent) && isValidEmail_(r.email)).length;
   try {
     sendScheduleConfirmation_(jobs[id], pending, false);
   } catch (err) {
@@ -590,11 +593,35 @@ function sendScheduleReport_(job, failure) {
 
 /** The deployed web app URL, or '' if the script isn't deployed as a web app. */
 function webAppUrl_() {
-  try {
-    return ScriptApp.getService().getUrl() || '';
-  } catch (e) {
-    return '';
+  // ScriptApp.getService().getUrl() can return a wrong (legacy) address for container-bound
+  // scripts, so the user pastes the URL from "Deploy > Manage deployments" once instead.
+  return PropertiesService.getUserProperties().getProperty(CONFIG.PROP_WEBAPP_URL) || '';
+}
+
+/** Menu: save (or clear) the web app URL used for the change/cancel button in emails. */
+function setWebAppUrl() {
+  const ui = SpreadsheetApp.getUi();
+  const current = webAppUrl_();
+  const res = ui.prompt(t('webapp_title'), t('webapp_prompt', { current: current || t('webapp_none') }), ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  const url = res.getResponseText().trim();
+  const props = PropertiesService.getUserProperties();
+  if (!url) {
+    props.deleteProperty(CONFIG.PROP_WEBAPP_URL);
+    ui.alert(t('webapp_title'), t('webapp_cleared'), ui.ButtonSet.OK);
+    return;
   }
+  if (!isWebAppUrl_(url)) {
+    ui.alert(t('webapp_title'), t('webapp_invalid'), ui.ButtonSet.OK);
+    return;
+  }
+  props.setProperty(CONFIG.PROP_WEBAPP_URL, url);
+  ui.alert(t('webapp_title'), t('webapp_saved'), ui.ButtonSet.OK);
+}
+
+/** Accepts only a deployed Apps Script web app address (…/macros/…/s/<id>/exec), without query. */
+function isWebAppUrl_(url) {
+  return /^https:\/\/script\.google\.com\/(a\/macros\/[^\/?#]+|macros)\/s\/[A-Za-z0-9_-]+\/exec$/.test(url);
 }
 
 function manageLink_(job) {

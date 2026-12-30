@@ -36,6 +36,7 @@ Existing sheets keep working: `EMAIL_SENT` statuses and `{{Name}}`-style fields 
 - **Scheduled sending**: one-off time-driven triggers, a list with cancel in the sidebar, automatic continuation for long lists, and an emailed summary. Manual and scheduled runs share a script lock so they never overlap.
 - Dates in the sidebar use the spreadsheet's time zone (instead of a fixed Asia/Seoul); the scheduled-send email shows the time zone.
 - Schedule **confirmation email**; optional **web app** page to change the time or cancel from the email (access "Only myself", random token per job, two-click cancel).
+- The web app URL for the email button is saved once via the menu **Set web app URL** (Apps Script's `getUrl()` can return a wrong address for spreadsheet-bound scripts). The schedule confirmation email now counts already-sent people for resend jobs.
 - **Preview** button (merged email for the first recipient, nothing sent) and **pre-send checks** for missing merge fields and duplicate addresses; recipient count shown under the sheet selector.
 - **Easier resending**: "Also resend to people already sent to" checkbox (statuses reset when sending starts, safe across continuation runs) and a menu item to clear the status of selected rows.
 - The last used draft, From address and CC/BCC are remembered.

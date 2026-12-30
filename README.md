@@ -129,11 +129,13 @@ By default you change or cancel a scheduled send in the sidebar. If you deploy t
 
 1. In the Apps Script editor: **Deploy → New deployment** → type **Web app**.
 2. **Execute as: Me**, **Who has access: Only myself** (these are also the defaults in `appsscript.json`). Click **Deploy**.
-3. Schedule a send again — the next confirmation email contains the button.
+3. Copy the **Web app URL** shown in **Deploy → Manage deployments** (it ends with `/exec`), then in the spreadsheet choose **▼Mail Merge▼ → Set web app URL (email buttons)** and paste it.
+4. Schedule a send again — the next confirmation email contains the button.
 
 Please note:
 
 - ⚠️ **Keep access on "Only myself".** The page runs with your permissions; "Anyone" would let anyone holding a link change your schedule.
+- The URL must be pasted by hand: Apps Script's own `getUrl()` can return a wrong address for spreadsheet-bound scripts.
 - Opening the link changes nothing by itself — you must press a button (cancel needs two clicks), so mail scanners that pre-open links can't cancel a send. Each link carries a random token and stops working once the send is done or cancelled.
 - After updating the code, update the deployment: **Deploy → Manage deployments → Edit → Version: New version**. Creating a *new* deployment changes the URL, and links in older emails stop working.
 - If you're signed in to several Google accounts in one browser, the page may say "Sorry, unable to open the file". Open it in a browser profile or private window signed in to the account that owns the sheet.

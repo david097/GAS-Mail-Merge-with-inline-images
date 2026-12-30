@@ -117,7 +117,7 @@ LANGS.ko = {
   confirm_manage_button: '예약 변경·취소',
   confirm_open_sheet: '시트 열기',
   confirm_note: '정한 시각보다 몇 분 늦게 시작될 수 있습니다. 초안과 명단은 발송 시점 기준이니, 발송될 때까지 Gmail 초안을 지우지 마세요.',
-  confirm_no_webapp: '팁: 스크립트를 웹 앱으로 배포하면(배포 > 새 배포 > 웹 앱, 액세스 "나만") 이 메일에 예약 변경·취소 버튼이 생깁니다.',
+  confirm_no_webapp: '팁: 스크립트를 웹 앱으로 배포하고(배포 > 새 배포 > 웹 앱, 액세스 "나만") 메뉴의 "웹 앱 주소 설정"에 URL을 붙여 넣으면 이 메일에 예약 변경·취소 버튼이 생깁니다.',
   manage_title: '메일머지 예약',
   manage_not_found: '이 예약을 찾을 수 없습니다. 이미 발송되었거나 취소되었을 수 있습니다.',
   manage_running: '이미 발송이 진행 중이라 변경하거나 취소할 수 없습니다.',
@@ -148,4 +148,12 @@ LANGS.ko = {
   resend_line: '↻ 이미 보낸 {m}명도 포함합니다 (발송을 시작할 때 발송 기록이 초기화됩니다).',
   skip_sent_hint: 'ℹ 이전 발송 기록(EMAIL_SENT)이 있는 {m}명은 제외됩니다. 새 메일을 모두에게 보내는 거라면 \'이미 보낸 사람에게도 다시 보내기\'를 체크하세요.',
   resend_mail_note: '재발송: 이미 보낸 사람에게도 다시 보냅니다.',
+  // Web app URL setting
+  menu_webapp: '웹 앱 주소 설정 (메일 버튼)',
+  webapp_title: '웹 앱 주소',
+  webapp_prompt: '배포 > 배포 관리에 표시된 웹 앱 URL(끝이 /exec)을 붙여 넣으세요. 비워 두고 확인하면 메일 버튼이 꺼집니다.\n\n현재: {current}',
+  webapp_none: '설정 안 됨',
+  webapp_saved: '저장했습니다. 이제부터 예약 확인 메일에 변경·취소 버튼이 들어갑니다.',
+  webapp_cleared: '해제했습니다. 예약 확인 메일에는 시트 열기 링크가 들어갑니다.',
+  webapp_invalid: '웹 앱 주소 형식이 아닙니다. 배포 > 배포 관리 > 웹 앱에 표시된 URL(https://script.google.com/…/exec)을 복사해 주세요.',
 };
